@@ -12,6 +12,18 @@ def canonical_candidate_key(item: FeedCandidate) -> tuple[str, str, str, str]:
     return (item.task_id.strip(), item.station_code.strip(), item.horn_id.strip(), item.candidate_id.strip())
 
 
+def physical_observation_key(item: FeedCandidate) -> tuple[str, str, str, float]:
+    """Identity of one physical observation, independent of the record id.
+
+    Adjacent observation windows may double-record the same horn sampling at the same
+    MJD under different candidate ids; those copies must be counted once.
+    """
+    return (
+        item.task_id.strip(), item.station_code.strip(),
+        item.horn_id.strip(), float(item.obs_mjd),
+    )
+
+
 def _is_inactive_slot(item: FeedCandidate) -> bool:
     if item.is_padding:
         return True
@@ -95,7 +107,9 @@ class DishCatalogService:
         task_map = build_task_index(tasks)
         active_list, active_mask, dropped_ids = [], [], []
         seen_ids: set[tuple[str, str]] = set()
+        seen_observations: set[tuple[str, str, str, float]] = set()
         masked_cnt = early_cnt = future_cnt = orphan_cnt = 0
+        dup_candidate_cnt = dup_observation_cnt = 0
 
         for item in candidates:
             if _is_inactive_slot(item):
@@ -115,11 +129,18 @@ class DishCatalogService:
                 dedup_key = (item.task_id, item.candidate_id)
                 if self._strict_dedup and dedup_key in seen_ids:
                     masked_cnt += 1
+                    dup_candidate_cnt += 1
                 else:
-                    seen_ids.add(dedup_key)
-                    active_mask.append(True)
-                    active_list.append(item)
-                    continue
+                    obs_key = physical_observation_key(item)
+                    if self._strict_dedup and obs_key in seen_observations:
+                        masked_cnt += 1
+                        dup_observation_cnt += 1
+                    else:
+                        seen_ids.add(dedup_key)
+                        seen_observations.add(obs_key)
+                        active_mask.append(True)
+                        active_list.append(item)
+                        continue
             active_mask.append(False)
             dropped_ids.append(item.candidate_id)
 
@@ -140,6 +161,8 @@ class DishCatalogService:
             masked_padding_count=masked_cnt, clipped_early_count=early_cnt,
             clipped_future_count=future_cnt, orphan_task_count=orphan_cnt,
             active_mask=tuple(active_mask), dropped_ids=tuple(dropped_ids),
+            duplicate_candidate_count=dup_candidate_cnt,
+            duplicate_observation_count=dup_observation_cnt,
         )
         return BatchPartitionPlan(mode, canonical, slices, slice_keys, audit)
 

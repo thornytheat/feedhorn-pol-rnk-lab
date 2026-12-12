@@ -15,7 +15,7 @@ from feedhorn_pol_rnk.dish_catalog.contracts import FeedCandidate, ObservationTa
 from feedhorn_pol_rnk.dish_catalog.service import DishCatalogService
 from feedhorn_pol_rnk.pol_ranker.contracts import RankedFeedCandidate, RankerConfig
 from feedhorn_pol_rnk.pol_ranker.service import PolRankerService
-from feedhorn_pol_rnk.rfi_quarantine.service import RfiQuarantineService
+from feedhorn_pol_rnk.rfi_quarantine.service import RfiQuarantineService, apply_coverage_fallback
 
 from .contracts import BenchmarkMetrics, FiveStateParityReport, ModeExecutionDigest, RankingParityReport
 
@@ -156,18 +156,21 @@ class GainParityService:
         scale_state = self._encoder.fit_scale_state(task_map, plan.canonical_order)
         encoded = self._encoder.encode_candidates(task_map, plan.canonical_order, scale_state)
         q_report = self._quarantine.evaluate_batch(encoded)
+        effective_weights, _ = apply_coverage_fallback(
+            encoded, q_report, self._quarantine.policy
+        )
         enc_map = {v.candidate_id: v for v in encoded}
 
         ranker = PolRankerService("RG-2026-v1", self._encoder.encoder_version, config=ranker_config)
         summaries = []
         for s_key, raw_slice in zip(plan.slice_keys, plan.slices):
             vecs = [enc_map[c.candidate_id] for c in raw_slice if c.candidate_id in enc_map]
-            summaries.append(self._reducer.summarize_shard(vecs, weights_by_id=q_report, shard_key=s_key))
-            ranker.accumulate_microbatch(vecs, effective_weights=q_report.weight_map, shard_key=s_key)
+            summaries.append(self._reducer.summarize_shard(vecs, weights_by_id=effective_weights, shard_key=s_key))
+            ranker.accumulate_microbatch(vecs, effective_weights=effective_weights, shard_key=s_key)
 
         moments = self._reducer.finalize_moments(summaries)
         receipt = ranker.apply_accumulated_step()
-        ranked = ranker.score_and_rank(encoded, effective_weights=q_report.weight_map)
+        ranked = ranker.score_and_rank(encoded, effective_weights=effective_weights)
         top_horns = tuple((tid, tuple(r.candidate_id for r in rows)) for tid, rows in sorted(ranked.items()))
         scores_flat = tuple(sorted((r.candidate_id, r.score) for rows in ranked.values() for r in rows))
         return ModeExecutionDigest(mode_name, len(plan.slices), moments.canonical_digest, receipt.weights_after, receipt.bias_after, top_horns, scores_flat)
@@ -202,18 +205,21 @@ class GainParityService:
         scale_state = self._encoder.fit_scale_state(task_map, plan.canonical_order)
         encoded = self._encoder.encode_candidates(task_map, plan.canonical_order, scale_state)
         q_report = self._quarantine.evaluate_batch(encoded)
+        effective_weights, _ = apply_coverage_fallback(
+            encoded, q_report, self._quarantine.policy
+        )
         enc_map = {v.candidate_id: v for v in encoded}
         ranker = PolRankerService(encoder_version=self._encoder.encoder_version)
         latencies, summaries = [], []
         for s_key, raw_slice in zip(plan.slice_keys, plan.slices):
             bt0 = time.perf_counter()
             vecs = [enc_map[c.candidate_id] for c in raw_slice if c.candidate_id in enc_map]
-            summaries.append(self._reducer.summarize_shard(vecs, weights_by_id=q_report, shard_key=s_key))
-            ranker.accumulate_microbatch(vecs, effective_weights=q_report.weight_map, shard_key=s_key)
+            summaries.append(self._reducer.summarize_shard(vecs, weights_by_id=effective_weights, shard_key=s_key))
+            ranker.accumulate_microbatch(vecs, effective_weights=effective_weights, shard_key=s_key)
             latencies.append((time.perf_counter() - bt0) * 1000.0)
         self._reducer.finalize_moments(summaries)
         ranker.apply_accumulated_step()
-        ranker.score_and_rank(encoded, effective_weights=q_report.weight_map)
+        ranker.score_and_rank(encoded, effective_weights=effective_weights)
         return (time.perf_counter() - t0) * 1000.0, latencies
 
     def run_benchmark(self, candidate_count: int = 600, batch_size: int = 32) -> BenchmarkMetrics:

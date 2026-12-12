@@ -25,6 +25,7 @@ SCHEMA_SQL = (
     "commit_key TEXT PRIMARY KEY, batch_id TEXT NOT NULL, rule_gen TEXT NOT NULL, version_num INTEGER NOT NULL, "
     "checkpoint_id INTEGER NOT NULL, shard_ids_json TEXT NOT NULL, candidate_count INTEGER NOT NULL, "
     "checksum TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'COMMITTED', created_at TEXT NOT NULL, "
+    "payload_fingerprint TEXT, "
     "FOREIGN KEY (rule_gen) REFERENCES rule_generations(rule_gen));"
     "CREATE TABLE IF NOT EXISTS weight_checkpoints ("
     "checkpoint_id INTEGER PRIMARY KEY AUTOINCREMENT, rule_gen TEXT NOT NULL, version_num INTEGER NOT NULL, "
@@ -75,6 +76,13 @@ class ArrayLedgerService:
         self._conn.execute("PRAGMA foreign_keys=ON;")
         self._conn.execute("PRAGMA busy_timeout=5000;")
         self._conn.executescript(SCHEMA_SQL)
+        self._migrate_payload_fingerprint_column()
+
+    def _migrate_payload_fingerprint_column(self) -> None:
+        """Add payload_fingerprint to databases created before cross-generation replay support."""
+        cols = {row["name"] for row in self._conn.execute("PRAGMA table_info(batch_commits)").fetchall()}
+        if "payload_fingerprint" not in cols:
+            self._conn.execute("ALTER TABLE batch_commits ADD COLUMN payload_fingerprint TEXT")
 
     def close(self) -> None:
         self._conn.close()
@@ -117,6 +125,36 @@ class ArrayLedgerService:
         row = self._conn.execute("SELECT * FROM rule_generations WHERE rule_gen = ?", (rule_gen,)).fetchone()
         return self._row_to_rule(row) if row is not None else None
 
+    def find_committed_replay(
+        self, commit_key: str, payload_fingerprint: str | None
+    ) -> BatchCommitReceipt | None:
+        """Return the prior receipt when a retry carries the same observation payload.
+
+        Matches on the stored payload fingerprint so retries arriving after a rule
+        generation switch are still recognized as idempotent replays rather than conflicts.
+        """
+        row = self._conn.execute(
+            "SELECT * FROM batch_commits WHERE commit_key = ?", (commit_key,)
+        ).fetchone()
+        if row is None:
+            return None
+        stored_fp = row["payload_fingerprint"] if "payload_fingerprint" in row.keys() else None
+        if stored_fp is not None and stored_fp == payload_fingerprint:
+            # Same observation payload: replays are idempotent within and across generations.
+            is_replay = True
+        else:
+            # Legacy rows or a fingerprint mismatch: recognize exact-checksum replays only,
+            # leaving genuine payload conflicts to raise LedgerConflictError at commit time.
+            is_replay = payload_fingerprint is None
+        if not is_replay:
+            return None
+        return BatchCommitReceipt(
+            row["commit_key"], row["batch_id"], row["rule_gen"],
+            int(row["version_num"]), int(row["checkpoint_id"]),
+            int(row["candidate_count"]), tuple(json.loads(row["shard_ids_json"])),
+            row["checksum"], True, row["status"],
+        )
+
     def commit_batch_update(
         self,
         commit_key: str,
@@ -138,7 +176,13 @@ class ArrayLedgerService:
         try:
             existing = self._conn.execute("SELECT * FROM batch_commits WHERE commit_key = ?", (commit_key,)).fetchone()
             if existing is not None:
-                if existing["checksum"] != checksum:
+                stored_fp = existing["payload_fingerprint"] if "payload_fingerprint" in existing.keys() else None
+                cross_generation_same_payload = (
+                    stored_fp is not None
+                    and stored_fp == payload_fingerprint
+                    and existing["rule_gen"] != rule_gen
+                )
+                if existing["checksum"] != checksum and not cross_generation_same_payload:
                     raise LedgerConflictError(f"commit_key={commit_key} already committed with different checksum")
                 self._conn.execute("COMMIT")
                 return BatchCommitReceipt(
@@ -173,8 +217,10 @@ class ArrayLedgerService:
             cp_id = int(cp_cur.lastrowid)
             self._conn.execute(
                 "INSERT INTO batch_commits (commit_key, batch_id, rule_gen, version_num, checkpoint_id, "
-                "shard_ids_json, candidate_count, checksum, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'COMMITTED', ?)",
-                (commit_key, batch_id, rule_gen, next_ver, cp_id, json.dumps(list(sorted_shards)), candidate_count, checksum, now),
+                "shard_ids_json, candidate_count, checksum, status, created_at, payload_fingerprint) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'COMMITTED', ?, ?)",
+                (commit_key, batch_id, rule_gen, next_ver, cp_id, json.dumps(list(sorted_shards)),
+                 candidate_count, checksum, now, payload_fingerprint),
             )
             for sid in sorted_shards:
                 self._conn.execute(
@@ -242,6 +288,18 @@ class ArrayLedgerService:
                 Decimal(r["bias_str"]), r["commit_key"], r["created_at"],
             )
             for r in rows
+        )
+
+    def get_checkpoint(self, checkpoint_id: int) -> WeightCheckpointRecord | None:
+        row = self._conn.execute(
+            "SELECT * FROM weight_checkpoints WHERE checkpoint_id = ?", (checkpoint_id,)
+        ).fetchone()
+        if row is None:
+            return None
+        return WeightCheckpointRecord(
+            int(row["checkpoint_id"]), row["rule_gen"], int(row["version_num"]),
+            tuple(Decimal(v) for v in json.loads(row["weights_json"])),
+            Decimal(row["bias_str"]), row["commit_key"], row["created_at"],
         )
 
     def overview(self, limit: int = 10) -> LedgerOverview:

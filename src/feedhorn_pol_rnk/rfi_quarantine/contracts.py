@@ -41,6 +41,7 @@ class QuarantineDecision:
     effective_weight: float
     reason: str
     is_rare_mmwave: bool
+    shard_isolated: bool = False
 
 
 @dataclass(frozen=True)
@@ -68,3 +69,17 @@ class QuarantineReport:
 
     def effective_weight_for(self, candidate_id: str, fallback: float = 0.0) -> float:
         return self.weight_map.get(candidate_id, fallback)
+
+    def quarantined_ids(self) -> frozenset[str]:
+        return frozenset(d.candidate_id for d in self.decisions if d.status == "QUARANTINED")
+
+    def shard_isolated_rare_ids(self) -> frozenset[str]:
+        """Rare mmWave feeds isolated only because their whole shard was corrupt.
+
+        Feeds that tripped hard physical safety limits themselves are excluded and can
+        never be re-admitted by the coverage fallback.
+        """
+        return frozenset(
+            d.candidate_id for d in self.decisions
+            if d.status == "QUARANTINED" and d.is_rare_mmwave and d.shard_isolated
+        )

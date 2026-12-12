@@ -79,6 +79,8 @@ class FeedSlotAudit:
     orphan_task_count: int
     active_mask: tuple[bool, ...]
     dropped_ids: tuple[str, ...] = field(default_factory=tuple)
+    duplicate_candidate_count: int = 0
+    duplicate_observation_count: int = 0
 
 
 @dataclass(frozen=True)

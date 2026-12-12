@@ -56,6 +56,38 @@ def _valid_phys(val: float | None) -> bool:
     return val is not None and math.isfinite(val) and val not in (-999.0, -9999.0, 999999.0)
 
 
+def apply_coverage_fallback(
+    encoded_vectors: Sequence[EncodedFeedVector],
+    report: QuarantineReport,
+    policy: QuarantinePolicy,
+) -> tuple[dict[str, float], frozenset[str]]:
+    """Re-admit isolated rare mmWave feeds only for tasks left without any eligible feed.
+
+    Returns the effective weight map (a copy, never mutating the report) and the set of
+    candidate ids reinstated as the minimum-weight coverage fallback. Selection is
+    deterministic, so every partition topology converges on the same board. When a
+    healthy alternative exists for a task, none of its isolated feeds is re-admitted and
+    the resulting board is identical to running without any fallback.
+    """
+    effective = dict(report.weight_map)
+    eligible_by_task: dict[str, list[str]] = {}
+    rare_isolated_by_task: dict[str, list[str]] = {}
+    for vec in encoded_vectors:
+        if effective.get(vec.candidate_id, 0.0) > 0.0:
+            eligible_by_task.setdefault(vec.task_id, []).append(vec.candidate_id)
+        elif vec.candidate_id in report.shard_isolated_rare_ids():
+            rare_isolated_by_task.setdefault(vec.task_id, []).append(vec.candidate_id)
+
+    fallback_ids: set[str] = set()
+    for task_id, rare_ids in rare_isolated_by_task.items():
+        if eligible_by_task.get(task_id):
+            continue
+        chosen = sorted(rare_ids)[0]
+        effective[chosen] = policy.rare_mmwave_min_weight
+        fallback_ids.add(chosen)
+    return effective, frozenset(fallback_ids)
+
+
 class RfiQuarantineService:
     """Evaluates physical safety limits, quarantines corrupted shards, and shields mmWave tasks."""
 
@@ -137,12 +169,22 @@ class RfiQuarantineService:
         decisions, weight_map = [], {}
         counts = {"QUARANTINED": 0, "DOWNWEIGHTED": 0, "RARE_PRESERVED": 0, "CLEAN": 0}
         for vec, status, eff_w, reason, is_rare in prelim:
-            if vec.shard_id in bad_shards and not is_rare:
+            # A corrupt shard is isolated wholesale. Rare mmWave feeds are not exempt:
+            # they receive the same zero-weight isolation verdict, while the pipeline's
+            # coverage fallback may re-admit feeds that were healthy on their own merits.
+            # Feeds that tripped hard physical limits themselves stay ineligible forever.
+            shard_isolated = vec.shard_id in bad_shards and status != "QUARANTINED"
+            if vec.shard_id in bad_shards:
                 status, eff_w, reason = "QUARANTINED", 0.0, f"corrupt_shard({vec.shard_id}):{reason}"
             eff_w = max(0.0, min(1.0, eff_w))
             weight_map[vec.candidate_id] = eff_w
             counts[status] += 1
-            decisions.append(QuarantineDecision(vec.candidate_id, vec.task_id, vec.shard_id, status, vec.base_weight, eff_w, reason, is_rare))
+            decisions.append(
+                QuarantineDecision(
+                    vec.candidate_id, vec.task_id, vec.shard_id, status, vec.base_weight,
+                    eff_w, reason, is_rare, shard_isolated,
+                )
+            )
 
         return QuarantineReport(
             tuple(decisions), weight_map, tuple(summaries),

@@ -136,6 +136,34 @@ class TestDishCatalog(unittest.TestCase):
         with self.assertRaises(ValueError):
             partition_into_microbatches(dup_items, batch_size=0)
 
+    def test_same_physical_observation_in_adjacent_windows_is_deduped_once(self) -> None:
+        svc = DishCatalogService(strict_dedup=True)
+        task = _sample_task()
+        items = [
+            _sample_cand("C-OBS-1", station="ANT-05", horn="FH-L-50", obs_mjd=60600.50),
+            _sample_cand("C-OBS-1-COPY", station="ANT-05", horn="FH-L-50", obs_mjd=60600.50),
+            _sample_cand("C-OBS-2", station="ANT-06", horn="FH-L-51", obs_mjd=60600.60),
+        ]
+        plan = svc.prepare_batch([task], items, batch_size=4)
+        self.assertEqual(plan.audit.valid_count, 2)
+        self.assertEqual(plan.audit.duplicate_observation_count, 1)
+        self.assertEqual(plan.audit.duplicate_candidate_count, 0)
+        self.assertIn("C-OBS-1-COPY", plan.audit.dropped_ids)
+        self.assertEqual(
+            [c.candidate_id for c in plan.canonical_order], ["C-OBS-1", "C-OBS-2"]
+        )
+
+    def test_distinct_observations_same_horn_different_mjd_are_both_kept(self) -> None:
+        svc = DishCatalogService(strict_dedup=True)
+        task = _sample_task()
+        items = [
+            _sample_cand("C-T1", station="ANT-05", horn="FH-L-50", obs_mjd=60600.50),
+            _sample_cand("C-T2", station="ANT-05", horn="FH-L-50", obs_mjd=60600.70),
+        ]
+        plan = svc.prepare_batch([task], items, batch_size=4)
+        self.assertEqual(plan.audit.valid_count, 2)
+        self.assertEqual(plan.audit.duplicate_observation_count, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

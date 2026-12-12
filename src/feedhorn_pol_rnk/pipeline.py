@@ -17,7 +17,7 @@ from .gain_parity.contracts import BenchmarkMetrics
 from .gain_parity.service import GainParityService, generate_synthetic_array_workload
 from .pol_ranker.contracts import RankerConfig, RankerStateSnapshot
 from .pol_ranker.service import PolRankerService
-from .rfi_quarantine.service import RfiQuarantineService
+from .rfi_quarantine.service import RfiQuarantineService, apply_coverage_fallback
 
 
 @dataclass(frozen=True)
@@ -32,6 +32,8 @@ class AlignmentExecutionResult:
     clipped_window: int
     quarantined_candidates: int
     rare_preserved_candidates: int
+    eligible_candidates: int
+    fallback_preserved_candidates: int
     moment_digest: str
     step_count: int
     ledger_version: int
@@ -47,6 +49,8 @@ class AlignmentExecutionResult:
             "masked_padding": self.masked_padding, "clipped_window": self.clipped_window,
             "quarantined_candidates": self.quarantined_candidates,
             "rare_preserved_candidates": self.rare_preserved_candidates,
+            "eligible_candidates": self.eligible_candidates,
+            "fallback_preserved_candidates": self.fallback_preserved_candidates,
             "moment_digest": self.moment_digest, "step_count": self.step_count,
             "ledger_version": self.ledger_version, "idempotent_replay": self.idempotent_replay,
             "ndcg_at_5": round(self.ndcg_at_5, 6), "rankings_by_task": self.rankings_by_task,
@@ -80,6 +84,20 @@ class ArrayRankingPipeline:
             RankerStateSnapshot(
                 active.rule_gen, active.encoder_version, active.weights,
                 active.bias, max(0, active.version_num - 1), self.ranker.snapshot().purge_count,
+            )
+        )
+
+    def _restore_ranker_to_checkpoint(self, rule_gen: str, checkpoint_id: int) -> None:
+        """Restore the exact ranker state behind a prior commit so replays reproduce its board."""
+        checkpoint = self.ledger.get_checkpoint(checkpoint_id)
+        if checkpoint is None or checkpoint.rule_gen != rule_gen:
+            self._sync_ranker_from_ledger()
+            return
+        self.ranker.restore_snapshot(
+            RankerStateSnapshot(
+                checkpoint.rule_gen, self.encoder.encoder_version, checkpoint.weights,
+                checkpoint.bias, max(0, checkpoint.version_num - 1),
+                self.ranker.snapshot().purge_count,
             )
         )
 
@@ -117,26 +135,60 @@ class ArrayRankingPipeline:
         scale_state = self.encoder.fit_scale_state(task_map, plan.canonical_order)
         encoded = self.encoder.encode_candidates(task_map, plan.canonical_order, scale_state)
         q_report = self.quarantine.evaluate_batch(encoded)
+        # Coverage fallback: an isolated rare mmWave feed is re-admitted at the minimum
+        # weight only for tasks that would otherwise have no eligible feed at all. The
+        # quarantine verdict itself stays isolated; only the effective weights change.
+        effective_weights, fallback_ids = apply_coverage_fallback(
+            encoded, q_report, self.quarantine.policy
+        )
         enc_map = {v.candidate_id: v for v in encoded}
-        pre_rankings = self.ranker.score_and_rank(encoded, effective_weights=q_report.weight_map)
 
-        summaries = []
+        summaries, slice_vectors = [], []
         for s_key, raw_slice in zip(plan.slice_keys, plan.slices):
             vecs = [enc_map[c.candidate_id] for c in raw_slice if c.candidate_id in enc_map]
-            summaries.append(self.reducer.summarize_shard(vecs, weights_by_id=q_report, shard_key=s_key))
-            self.ranker.accumulate_microbatch(vecs, q_report.weight_map, s_key, active_rule.rule_gen)
-
+            slice_vectors.append(vecs)
+            summaries.append(
+                self.reducer.summarize_shard(vecs, weights_by_id=effective_weights, shard_key=s_key)
+            )
         moments = self.reducer.finalize_moments(summaries)
+        eligible_count = sum(1 for w in effective_weights.values() if w > 0.0)
+        payload_fp = f"{moments.canonical_digest}:{mode}:{eligible_count}"
+
+        # Pre-flight idempotency: an out-of-order or post-switch retry of the same observation
+        # payload never steps the ranker again and never posts a second ledger entry.
+        replay_receipt = self.ledger.find_committed_replay(commit_key, payload_fp)
+        if replay_receipt is not None:
+            self._restore_ranker_to_checkpoint(
+                replay_receipt.rule_gen, replay_receipt.checkpoint_id
+            )
+            rankings = self.ranker.score_and_rank(encoded, effective_weights=effective_weights)
+            rel_map = {c.candidate_id: c.relevance_grade for c in plan.canonical_order}
+            reconcile = self.parity.reconcile_rankings(rankings, rankings, rel_map, cutoff_k=5)
+            serialized = {tid: [r.to_dict() for r in rows] for tid, rows in rankings.items()}
+            return AlignmentExecutionResult(
+                batch_id, replay_receipt.commit_key, replay_receipt.rule_gen, self.encoder.encoder_version,
+                mode, plan.audit.valid_count, plan.audit.masked_padding_count,
+                plan.audit.clipped_early_count + plan.audit.clipped_future_count,
+                q_report.quarantined_count, q_report.rare_preserved_count,
+                eligible_count, len(fallback_ids), moments.canonical_digest,
+                self.ranker.snapshot().step_count, replay_receipt.version_num,
+                True, reconcile.ndcg_at_k, serialized,
+            )
+
+        pre_rankings = self.ranker.score_and_rank(encoded, effective_weights=effective_weights)
+        for s_key, vecs in zip(plan.slice_keys, slice_vectors):
+            self.ranker.accumulate_microbatch(vecs, effective_weights, s_key, active_rule.rule_gen)
+
         before_snap = self.ranker.snapshot()
         update_receipt = self.ranker.apply_accumulated_step()
         shard_ids = sorted({c.shard_id for c in plan.canonical_order})
-        payload_fp = f"{moments.canonical_digest}:{mode}:{plan.audit.valid_count}"
+        # Reconciliation counts exclude isolated feeds; fallback feeds are eligible again.
 
         try:
             commit_receipt: BatchCommitReceipt = self.ledger.commit_batch_update(
                 commit_key, batch_id, active_rule.rule_gen, active_rule.version_num,
                 update_receipt.weights_after, update_receipt.bias_after,
-                shard_ids, plan.audit.valid_count, payload_fingerprint=payload_fp,
+                shard_ids, eligible_count, payload_fingerprint=payload_fp,
             )
         except Exception:
             self.ranker.restore_snapshot(before_snap)
@@ -145,7 +197,7 @@ class ArrayRankingPipeline:
         if commit_receipt.idempotent_replay:
             self._sync_ranker_from_ledger()
 
-        post_rankings = self.ranker.score_and_rank(encoded, effective_weights=q_report.weight_map)
+        post_rankings = self.ranker.score_and_rank(encoded, effective_weights=effective_weights)
         rel_map = {c.candidate_id: c.relevance_grade for c in plan.canonical_order}
         reconcile = self.parity.reconcile_rankings(pre_rankings, post_rankings, rel_map, cutoff_k=5)
         serialized = {tid: [r.to_dict() for r in rows] for tid, rows in post_rankings.items()}
@@ -153,7 +205,8 @@ class ArrayRankingPipeline:
             batch_id, commit_receipt.commit_key, commit_receipt.rule_gen, self.encoder.encoder_version,
             mode, plan.audit.valid_count, plan.audit.masked_padding_count,
             plan.audit.clipped_early_count + plan.audit.clipped_future_count,
-            q_report.quarantined_count, q_report.rare_preserved_count, moments.canonical_digest,
+            q_report.quarantined_count, q_report.rare_preserved_count,
+            eligible_count, len(fallback_ids), moments.canonical_digest,
             self.ranker.snapshot().step_count, commit_receipt.version_num,
             commit_receipt.idempotent_replay, reconcile.ndcg_at_k, serialized,
         )

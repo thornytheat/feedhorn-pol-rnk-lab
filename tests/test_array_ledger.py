@@ -199,6 +199,74 @@ class TestArrayLedger(unittest.TestCase):
         finally:
             ledger.close()
 
+    def test_cross_generation_retry_same_payload_is_idempotent_not_conflict(self) -> None:
+        ledger = ArrayLedgerService(":memory:")
+        try:
+            ledger.register_rule_generation(_snap("RG-2026-v1"), activate=True)
+            new_w = tuple(w + Decimal("0.01") for w in DEFAULT_RANKER_WEIGHTS)
+            first = ledger.commit_batch_update(
+                commit_key="ck-cross", batch_id="b-cross", rule_gen="RG-2026-v1",
+                expected_version=1, new_weights=new_w, new_bias=Decimal("0.02"),
+                shard_ids=["subarray-01"], candidate_count=5,
+                payload_fingerprint="digest-abc:micro_batch:5",
+            )
+            # Simulate a rule switch: the active generation changes and weights differ.
+            ledger.register_rule_generation(
+                _snap("RG-2026-v2", bias="0.3"), activate=True
+            )
+            replay = ledger.commit_batch_update(
+                commit_key="ck-cross", batch_id="b-cross", rule_gen="RG-2026-v2",
+                expected_version=1, new_weights=tuple(w + Decimal("0.09") for w in DEFAULT_RANKER_WEIGHTS),
+                new_bias=Decimal("0.55"), shard_ids=["subarray-01"], candidate_count=5,
+                payload_fingerprint="digest-abc:micro_batch:5",
+            )
+            self.assertTrue(replay.idempotent_replay)
+            self.assertEqual(replay.version_num, first.version_num)
+            self.assertEqual(ledger.overview().total_commits, 1)
+        finally:
+            ledger.close()
+
+    def test_same_generation_payload_mismatch_still_conflicts(self) -> None:
+        ledger = ArrayLedgerService(":memory:")
+        try:
+            ledger.register_rule_generation(_snap("RG-2026-v1"), activate=True)
+            new_w = tuple(w + Decimal("0.01") for w in DEFAULT_RANKER_WEIGHTS)
+            ledger.commit_batch_update(
+                commit_key="ck-mismatch", batch_id="b", rule_gen="RG-2026-v1",
+                expected_version=1, new_weights=new_w, new_bias=Decimal("0.02"),
+                shard_ids=["subarray-01"], candidate_count=5,
+                payload_fingerprint="fp-a",
+            )
+            with self.assertRaises(LedgerConflictError):
+                ledger.commit_batch_update(
+                    commit_key="ck-mismatch", batch_id="b", rule_gen="RG-2026-v1",
+                    expected_version=2, new_weights=new_w, new_bias=Decimal("0.02"),
+                    shard_ids=["subarray-01"], candidate_count=6,
+                    payload_fingerprint="fp-different",
+                )
+        finally:
+            ledger.close()
+
+    def test_find_committed_replay_matches_fingerprint(self) -> None:
+        ledger = ArrayLedgerService(":memory:")
+        try:
+            ledger.register_rule_generation(_snap("RG-2026-v1"), activate=True)
+            new_w = tuple(w + Decimal("0.01") for w in DEFAULT_RANKER_WEIGHTS)
+            ledger.commit_batch_update(
+                commit_key="ck-fp", batch_id="b-fp", rule_gen="RG-2026-v1",
+                expected_version=1, new_weights=new_w, new_bias=Decimal("0.02"),
+                shard_ids=["subarray-01"], candidate_count=5,
+                payload_fingerprint="fp-match",
+            )
+            hit = ledger.find_committed_replay("ck-fp", "fp-match")
+            self.assertIsNotNone(hit)
+            assert hit is not None
+            self.assertTrue(hit.idempotent_replay)
+            self.assertIsNone(ledger.find_committed_replay("ck-fp", "fp-other"))
+            self.assertIsNone(ledger.find_committed_replay("ck-missing", "fp-match"))
+        finally:
+            ledger.close()
+
 
 if __name__ == "__main__":
     unittest.main()

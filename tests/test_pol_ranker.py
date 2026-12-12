@@ -128,6 +128,25 @@ class TestPolRanker(unittest.TestCase):
         self.assertEqual([r.horn_id for r in ranked], ["FH-01", "FH-02", "FH-00"])
         self.assertEqual([r.rank_position for r in ranked], [1, 2, 3])
 
+    def test_score_and_rank_excludes_zero_weight_isolated_feeds(self) -> None:
+        ranker = PolRankerService()
+        vecs = [
+            _vec("C-ISOLATED", (0.9, 0.9, 0.9, 0.9, 0.9, 1.0), horn="FH-ISO"),
+            _vec("C-ALIVE", (0.2, 0.2, 0.2, 0.2, 0.2, 1.0), horn="FH-OK"),
+        ]
+        weights = {"C-ISOLATED": 0.0, "C-ALIVE": 0.8}
+        ranked = ranker.score_and_rank(vecs, effective_weights=weights)["OBS-R-01"]
+        self.assertEqual([r.candidate_id for r in ranked], ["C-ALIVE"])
+        self.assertEqual([r.rank_position for r in ranked], [1])
+
+    def test_score_and_rank_without_weight_map_keeps_base_weights(self) -> None:
+        ranker = PolRankerService()
+        vecs = [_vec("C-1", (0.1,) * 6), _vec("C-2", (0.2,) * 6)]
+        ranked = ranker.score_and_rank(vecs)["OBS-R-01"]
+        # No weight map: all feeds stay on the board, ordered by score (higher features first).
+        self.assertEqual({r.candidate_id for r in ranked}, {"C-1", "C-2"})
+        self.assertEqual(ranked[0].candidate_id, "C-2")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -7,6 +7,7 @@ import unittest
 from feedhorn_pol_rnk.band_encoder.contracts import EncodedFeedVector
 from feedhorn_pol_rnk.rfi_quarantine import (
     RfiQuarantineService,
+    apply_coverage_fallback,
     compute_robust_mad_scale,
     load_quarantine_policy,
 )
@@ -113,6 +114,63 @@ class TestRfiQuarantine(unittest.TestCase):
         med, scale = compute_robust_mad_scale([30.0, 31.0, 29.0, 30.5, 31.5, 90000.0])
         self.assertAlmostEqual(med, 30.75, places=2)
         self.assertLess(scale, 5.0)
+
+    def test_corrupt_shard_also_isolates_rare_mmwave_feed(self) -> None:
+        svc = RfiQuarantineService()
+        vecs = [
+            _vec("C-BAD-1", band="W", is_rare=True, tsys=5000.0, shard="subarray-bad"),
+            _vec("C-BAD-2", band="W", is_rare=True, vswr=9.0, shard="subarray-bad"),
+            _vec("C-RARE-BAD", band="W", is_rare=True, shard="subarray-bad"),
+            _vec("C-RARE-OK", band="W", is_rare=True, shard="subarray-clean"),
+        ]
+        report = svc.evaluate_batch(vecs)
+        bad = {d.candidate_id: d for d in report.decisions if d.shard_id == "subarray-bad"}
+        for decision in bad.values():
+            self.assertEqual(decision.status, "QUARANTINED")
+            self.assertEqual(decision.effective_weight, 0.0)
+        self.assertTrue(bad["C-RARE-BAD"].shard_isolated)
+        # Hard-fault feeds are not marked as shard-only isolation and can never fall back.
+        self.assertFalse(bad["C-BAD-1"].shard_isolated)
+        self.assertEqual(report.effective_weight_for("C-RARE-OK"), 1.0)
+
+    def test_coverage_fallback_readmits_only_when_task_uncovered(self) -> None:
+        svc = RfiQuarantineService()
+        task_vecs = [
+            _vec("C-BAD-1", band="W", is_rare=True, tsys=5000.0, shard="subarray-bad"),
+            _vec("C-RARE-BAD", band="W", is_rare=True, shard="subarray-bad"),
+            _vec("C-HEALTHY", band="W", is_rare=True, shard="subarray-clean"),
+        ]
+        report = svc.evaluate_batch(task_vecs)
+        # A healthy alternative exists: no fallback re-admission happens.
+        weights, fallback = apply_coverage_fallback(task_vecs, report, svc.policy)
+        self.assertEqual(fallback, frozenset())
+        self.assertEqual(weights["C-RARE-BAD"], 0.0)
+
+        # Only the corrupt shard remains: the rare feed is re-admitted at minimum weight.
+        only_bad = [v for v in task_vecs if v.shard_id == "subarray-bad"]
+        report_bad = svc.evaluate_batch(only_bad)
+        weights_bad, fallback_bad = apply_coverage_fallback(only_bad, report_bad, svc.policy)
+        self.assertEqual(fallback_bad, frozenset({"C-RARE-BAD"}))
+        self.assertEqual(weights_bad["C-RARE-BAD"], svc.policy.rare_mmwave_min_weight)
+        # The hard-fault feed stays at zero regardless of the fallback.
+        self.assertEqual(weights_bad["C-BAD-1"], 0.0)
+        # The original report verdict is never mutated by the fallback.
+        self.assertEqual(report_bad.effective_weight_for("C-RARE-BAD"), 0.0)
+
+    def test_coverage_fallback_is_deterministic_across_orderings(self) -> None:
+        svc = RfiQuarantineService()
+        # Three hard faults (3/5 = 0.6) push the shard over the 0.5 corrupt-shard threshold;
+        # the two otherwise-healthy rare feeds are then shard-isolated and eligible for fallback.
+        vecs = [
+            _vec("C-FAULT-1", band="W", is_rare=True, tsys=5000.0, shard="subarray-bad"),
+            _vec("C-FAULT-2", band="W", is_rare=True, vswr=9.0, shard="subarray-bad"),
+            _vec("C-FAULT-3", band="W", is_rare=True, xpol=3.0, shard="subarray-bad"),
+            _vec("C-Z", band="W", is_rare=True, shard="subarray-bad"),
+            _vec("C-A", band="W", is_rare=True, shard="subarray-bad"),
+        ]
+        report = svc.evaluate_batch(vecs)
+        _, picked = apply_coverage_fallback(list(reversed(vecs)), report, svc.policy)
+        self.assertEqual(picked, frozenset({"C-A"}))
 
 
 if __name__ == "__main__":

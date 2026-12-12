@@ -218,6 +218,10 @@ class PolRankerService:
             for vec in encoded_vectors:
                 self._validate_vector(vec)
                 eff_w = effective_weights.get(vec.candidate_id, vec.base_weight) if effective_weights is not None else vec.base_weight
+                # Isolated feeds carry zero effective weight: they must not hold a board
+                # position, so they are excluded from the official ranking entirely.
+                if eff_w <= 0.0:
+                    continue
                 x_dec = tuple(Decimal(str(v)) for v in vec.scaled_features)
                 logit = self._bias + sum(w * x for w, x in zip(self._weights, x_dec))
                 prob = bounded_logistic_prob(logit, self._config.logit_clip)
